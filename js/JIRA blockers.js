@@ -1,15 +1,13 @@
 // ==UserScript==
 // @name         JIRA blockers
 // @namespace    http://tampermonkey.net/
-// @version      3.0
+// @version      3.2
 // @description  hide unnecessary elements, mark scope creep issues added after sprint start
 // @author       You
 // @match        https://tinypass.atlassian.net/jira/*
 // @icon         data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==
 // @grant        GM_addStyle
 // @grant        unsafeWindow
-// @require      https://ajax.googleapis.com/ajax/libs/jquery/3.4.1/jquery.min.js
-// @require      https://gist.github.com/raw/2625891/waitForKeyElements.js
 // ==/UserScript==
 
 (function () {
@@ -23,84 +21,116 @@
     let cacheDbPromise = null;     // Promise<IDBDatabase>, page-lifetime cache
     const pendingFetches = new Map(); // key -> in-flight fetchIssueRecord promise
 
+    // linked-issue lozenges carry their own styles: AUI (aui-lozenge, ghx-label-*) is not loaded on the new board
+    GM_addStyle(`
+        .jbl-link { display: inline-block; box-sizing: border-box; max-width: 100%; overflow: hidden;
+                    text-overflow: ellipsis; vertical-align: middle; padding: 0 4px; border-radius: 3px;
+                    font-size: 11px; font-weight: 600; line-height: 16px; text-transform: uppercase;
+                    white-space: nowrap; text-decoration: none; }
+        .jbl-link:hover { text-decoration: underline; }
+        .jbl-done, .jbl-done:hover { background: var(--ds-background-success, #dcfff1); color: var(--ds-text-success, #216e4e);
+                    text-decoration: line-through; }
+        .jbl-open { background: var(--ds-background-danger-bold, #c9372c); color: var(--ds-text-inverse, #ffffff); }
+        /* current design: the card grid has no padding, every row brings its own */
+        [data-testid="board.content.cell.card"] #blockers_container { padding: 0 12px 8px; }
+    `);
+
     cleanupExpiredCache();
 
-    waitForKeyElements(
-        '<div id="content" class="z-index-content">',
-        checkFlag
-    );
-
-    async function checkFlag(element) {
-        let board = document.querySelector("[data-onboarding-observer-id='board-wrapper']");
-        if (board != null)
-        {
-            const runFlag = board.getAttribute('custom_blockers_run_flag');
-            if (runFlag == null || runFlag != 'true') {
-                board.setAttribute('custom_blockers_run_flag', 'true');
-                mainLoop();
-                board.setAttribute('custom_blockers_run_flag', 'false');
-            }
+    let mainLoopRunning = false;
+    setInterval(async () => {
+        if (mainLoopRunning) {
+            return;
         }
+        mainLoopRunning = true;
+        try {
+            await mainLoop();
+        } finally {
+            mainLoopRunning = false;
+        }
+    }, 2000);
+
+    // every tick re-checks all cards (React re-renders them on drag & drop, filters, scrolling);
+    // a card is skipped once its container carries the blockers_processed flag
+    async function mainLoop() {
+        const cards = findCards();
+        if (cards.length == 0) {
+            return;
+        }
+        const extraKeys = await getExtraIssueKeys(getBoardId());
+        cards.forEach(({ key, container, footerRow }) => {
+            if (container.getAttribute('blockers_processed') != 'true') {
+                container.setAttribute('blockers_processed', 'true');
+                processIssueCard(container, key);
+            }
+            if (footerRow != null && extraKeys.has(key)) {
+                appendExtraPill(footerRow);
+            }
+        });
     }
 
-    async function mainLoop() {
-        let progressBar = null;
-        // progress bar doesn't work
-        // let ghxOperations = document.querySelector("[data-testid='software-filters.ui.filter-selection-bar.filter-selection-bar']");
-        // if (ghxOperations != null) {
-        //     progressBar = document.createElement('div'); // create a progress bar
-        //     progressBar.innerHTML = '<div class="progress-container" style="height: 0.4rem; width: 12rem;border-radius: 0.2rem; background: #000;"><div class="progress" id="bar_element" style="height: 100%;width: 0;border-radius: 0.2rem;background: #ff4754;transition: width 0.4s ease;"></div></div>'
-        //     ghxOperations.appendChild(progressBar);
-        // }
-        // const changeProgress = (progress) => {
-        //     let bar = document.getElementById('bar_element');
-        //     if (bar != null) {
-        //         bar.style.width = `${progress}%`;
-        //     }
-        // };
-        await new Promise(resolve => setTimeout(resolve, 5000));
+    // returns [{key, container, footerRow}] for the cards of both board designs:
+    // container - where the blockers row is appended, footerRow - where the "extra" pill goes (null if unknown)
+    function findCards() {
+        const result = [];
 
-        const extraKeys = await getExtraIssueKeys(getBoardId());
-
-        let cardMarkers = document.querySelectorAll('[data-testid="platform-card.ui.card.focus-container"]');
-        cardMarkers.forEach(async cardMarker => {
-            let cardRoot = cardMarker.parentNode; // card container that holds the whole card
-            if (cardRoot == null) {
+        // Current design (2026-12), no data-testid inside the card:
+        // div[data-testid="board.content.cell.card"] > div > a[data-board-card-link] (full-card overlay link)
+        //                                                  + div (grid: summary row, parent row, footer row)
+        // The footer row holds the visible key link and, as its last child, the icon group
+        // (story points, days in column, development, priority, assignee).
+        document.querySelectorAll('[data-testid="board.content.cell.card"]').forEach(card => {
+            const grid = card.querySelector(':scope > div > div');
+            // the card's own key comes from its overlay link, never from a link of another issue inside the card
+            const key = getIssueKey(card.querySelector(':scope > div > a[data-board-card-link]'));
+            if (grid == null || key == null) {
                 return;
             }
+            const footer = [...grid.children].find(child =>
+                [...child.querySelectorAll('a[href*="/browse/"]')].some(link => getIssueKey(link) == key));
+            result.push({ key: key, container: grid, footerRow: footer != null ? footer.lastElementChild : null });
+        });
+
+        // Previous design, still used by some boards (e.g. company-managed AI3/426)
+        document.querySelectorAll('[data-testid="platform-card.ui.card.focus-container"]').forEach(cardMarker => {
+            const cardRoot = cardMarker.parentNode; // card container that holds the whole card
             // exactly one key.key lives inside a card subtree; take the issue key from its browse link
             // (index-based traversal breaks now that Jira injects <style data-emotion> nodes as first children)
-            let keyContainer = cardRoot.querySelector('[data-testid="platform-card.common.ui.key.key"]');
-            if (keyContainer == null) {
-                return;
-            }
-            let keyLink = keyContainer.querySelector('a[href*="/browse/"]');
-            if (keyLink == null) {
-                return;
-            }
-            let cardKey = keyLink.getAttribute('href').split('/browse/')[1].split(/[?#]/)[0]; // task number
-            if (!cardKey) {
+            const keyContainer = cardRoot.querySelector('[data-testid="platform-card.common.ui.key.key"]');
+            const key = keyContainer != null ? getIssueKey(keyContainer.querySelector('a[href*="/browse/"]')) : null;
+            if (key == null) {
                 return;
             }
             // stable insertion point: the content column that holds the footer (and all content sections)
-            let footer = cardRoot.querySelector('[data-testid="platform-card.ui.card.card-content.footer"]');
-            let cardContainer = footer != null ? footer.parentNode : cardRoot;
-            const blockersProcessed = cardContainer.getAttribute('blockers_processed');
-            if (blockersProcessed == null || blockersProcessed != 'true') {
-                cardContainer.setAttribute('blockers_processed', 'true');
-                processIssueCard(cardContainer, cardKey);
-            }
-            if (footer != null && extraKeys.has(cardKey)) {
-                appendExtraPill(footer);
-            }
+            const footer = cardRoot.querySelector('[data-testid="platform-card.ui.card.card-content.footer"]');
+            result.push({ key: key, container: footer != null ? footer.parentNode : cardRoot, footerRow: getOldFooterRow(footer) });
         });
 
-        // if (progressBar != null) { //delete a progress bar
-        //     let navParent = progressBar.parentNode
-        //     if (navParent != null) {
-        //         navParent.removeChild(progressBar);
-        //     }
-        // }
+        return result;
+    }
+
+    // issue key from a browse link: /jira/browse/KEY-1?x -> KEY-1
+    function getIssueKey(link) {
+        if (link == null) {
+            return null;
+        }
+        const key = link.getAttribute('href').split('/browse/')[1].split(/[?#]/)[0];
+        return key ? key : null;
+    }
+
+    // previous design: the "extra" pill goes next to the priority icon (or the estimate)
+    function getOldFooterRow(footer) {
+        if (footer == null) {
+            return null;
+        }
+        const priorityIcon = footer.querySelector('[data-testid="platform-card.common.ui.priority.icon"]');
+        const estimateWrapper = footer.querySelector('[data-testid="software-board.common.fields.estimate-field.static.estimate-wrapper"]');
+        if (priorityIcon != null) {
+            return priorityIcon.parentNode;
+        } else if (estimateWrapper != null) {
+            return estimateWrapper.parentNode;
+        }
+        return footer;
     }
 
     // extract the board id from the url, either /boards/123 or ?rapidView=123
@@ -354,13 +384,7 @@
             anchor.rel = 'noopener';
             anchor.draggable = false;
             anchor.textContent = linkedKey;
-            anchor.style.setProperty('font-size', '70%');
-            if (statusCategory == 'done') {
-                anchor.className = 'aui-lozenge ghx-label-6';
-                anchor.style.setProperty('text-decoration', 'line-through');
-            } else {
-                anchor.className = 'aui-lozenge ghx-label-14';
-            }
+            anchor.className = 'jbl-link ' + (statusCategory == 'done' ? 'jbl-done' : 'jbl-open');
             // the card itself is clickable (opens the card's own issue) and draggable, so keep these events
             // from bubbling up to it; the click then opens the linked issue instead
             ['pointerdown', 'mousedown', 'mouseup', 'keydown'].forEach(type => {
@@ -393,7 +417,8 @@
         // fallback: if the router did not react, load the url so the board opens with the modal
         setTimeout(() => {
             const stillTarget = new URL(pageWindow.location.href).searchParams.get('selectedIssue') == issueKey;
-            const modal = document.querySelector('[data-testid="issue.views.issue-details.issue-modal.modal-dialog"]');
+            // previous design / current design (2026-12)
+            const modal = document.querySelector('[data-testid="issue.views.issue-details.issue-modal.modal-dialog"], [data-testid="work-item-modal.modal-dialog"]');
             if (stillTarget && modal == null) {
                 pageWindow.location.assign(target.toString());
             }
@@ -430,17 +455,9 @@
     }
 
     // append an "extra" pill to a card added to the active sprint after it started
-    function appendExtraPill(footer) {
-        if (footer.querySelector('[data-extra-pill]') != null) {
+    function appendExtraPill(row) {
+        if (row.querySelector('[data-extra-pill]') != null) {
             return;
-        }
-        let row = footer;
-        let priorityIcon = footer.querySelector('[data-testid="platform-card.common.ui.priority.icon"]');
-        let estimateWrapper = footer.querySelector('[data-testid="software-board.common.fields.estimate-field.static.estimate-wrapper"]');
-        if (priorityIcon != null) {
-            row = priorityIcon.parentNode;
-        } else if (estimateWrapper != null) {
-            row = estimateWrapper.parentNode;
         }
         let pill = document.createElement('span');
         pill.setAttribute('data-extra-pill', 'true');
@@ -454,23 +471,10 @@
         pill.style.setProperty('white-space', 'nowrap');
         pill.style.setProperty('background', 'var(--ds-background-accent-orange-subtler, #FFF0B3)');
         pill.style.setProperty('color', 'var(--ds-text-accent-orange-bolder, #7F5F01)');
-        row.appendChild(pill);
+        pill.style.setProperty('align-self', 'center');
+        // keep the assignee avatar the last item of the row (current design)
+        const assignee = row.querySelector('[aria-label^="Assignee"]');
+        const assigneeItem = assignee != null ? [...row.children].find(child => child.contains(assignee)) : null;
+        row.insertBefore(pill, assigneeItem || null);
     }
-
-    // async function getChild(node, level, path) {
-    //     // example: let cardContainer = await getChild(card, 4, [1, 0, 0, 0]);
-    //     let child = node;
-    //     for (let i = 0; i < level; i++) {
-    //         const childPosition = path[i];
-    //         if (childPosition > child.childNodes.length - 1) {
-    //             // check array index
-    //             return null;
-    //         }
-    //         child = child.childNodes[childPosition];
-    //         if (child == null) {
-    //             break;
-    //         }
-    //     }
-    //     return child;
-    // }
 })();

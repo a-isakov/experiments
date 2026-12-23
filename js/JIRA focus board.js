@@ -1,32 +1,93 @@
 // ==UserScript==
 // @name         JIRA focus board
 // @namespace    http://tampermonkey.net/
-// @version      2.7
+// @version      2.10
 // @description  hide unnecessary elements
 // @author       You
 // @match        https://tinypass.atlassian.net/jira/*
 // @icon         data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==
 // @grant        GM_addStyle
-// @require      https://ajax.googleapis.com/ajax/libs/jquery/3.4.1/jquery.min.js
-// @require      https://gist.github.com/raw/2625891/waitForKeyElements.js
 // ==/UserScript==
 
 (function() {
     'use strict';
 
-    waitForKeyElements (
-        '<div id="content" class="z-index-content">',
-        appendButtons
-    );
+    // current design: toolbar parts found when focus mode is switched on; hidden elements have no size,
+    // so they cannot be found again by position when it is switched off
+    let focusToolbar = null;
 
-    function appendButtons(element) {
+    setInterval(appendButtons, 1000);
+
+    function appendButtons() {
         const content = document.getElementById('custom_expand_button');
         if (content == null) {
+            // previous design: end of the quick filters bar
             let filters = document.querySelector("[data-testid='software-filters.ui.filter-selection-bar.filter-selection-bar']");
+            if (filters == null) {
+                // current design (2026-12): end of the quick filters row under the toolbar,
+                // or the icon group on the right of the toolbar if the quick filters are not there (yet)
+                const rightGroup = findToolbarRightGroup();
+                filters = findQuickFiltersRow(rightGroup) || rightGroup;
+            }
             if (filters != null) {
                 addExpandButton(filters);
             }
+        } else if (document.querySelector("[data-testid='software-filters.ui.filter-selection-bar.filter-selection-bar']") == null) {
+            // current design: the quick filters row renders later than the toolbar, move the button there once it appears;
+            // not in focus mode - the toolbar is hidden then and cannot be found by position
+            if (getButtonPressed(content)) {
+                return;
+            }
+            const buttonContainer = content.parentElement;
+            const quickFilters = findQuickFiltersRow(findToolbarRightGroup());
+            if (quickFilters != null && buttonContainer.parentElement !== quickFilters) {
+                quickFilters.appendChild(buttonContainer);
+            }
         }
+    }
+
+    // Current design: the toolbar row has no data-testid, only the search field inside it does.
+    // Row = [left group: search, assignees, Filter, Group by] [right group: sprint, insights, settings, ..., more].
+    // Climb from the search field until an ancestor has a sibling with buttons that sits to its right on the same line
+    // and is pushed to the right edge of the row; the filter controls next to the search field (assignee avatars,
+    // Filter button) carry filter data-testids and are skipped.
+    function findToolbarRightGroup() {
+        const search = document.querySelector("[data-testid='filter-refinement.ui.search-field']");
+        for (let node = search; node != null && node.parentElement != null; node = node.parentElement) {
+            const box = node.getBoundingClientRect();
+            if (box.height == 0) {
+                continue;
+            }
+            const parent = node.parentElement;
+            const parentRight = parent.getBoundingClientRect().right - (parseFloat(getComputedStyle(parent).paddingRight) || 0);
+            for (const sibling of parent.children) {
+                if (sibling === node || sibling.querySelectorAll('button').length < 2
+                    || sibling.querySelector("[data-testid^='filter']") != null) {
+                    continue;
+                }
+                const siblingBox = sibling.getBoundingClientRect();
+                if (siblingBox.left >= box.right - 1 && Math.abs(siblingBox.top - box.top) < 8 && siblingBox.right >= parentRight - 2) {
+                    return sibling;
+                }
+            }
+        }
+        return null;
+    }
+
+    // Current design: the quick filters row is the sibling of the toolbar row below it (same parent as the right group).
+    function findQuickFiltersRow(rightGroup) {
+        if (rightGroup == null) {
+            return null;
+        }
+        const search = document.querySelector("[data-testid='filter-refinement.ui.search-field']");
+        const toolbarBottom = rightGroup.getBoundingClientRect().bottom;
+        for (const row of rightGroup.parentElement.children) {
+            if (row !== rightGroup && !row.contains(search) && row.querySelector('button') != null
+                && row.getBoundingClientRect().top >= toolbarBottom - 1) {
+                return row;
+            }
+        }
+        return null;
     }
 
     function addExpandButton(parent) {
@@ -137,6 +198,9 @@
                     quickFilters.setAttribute('focus_modified', 'true');
                 }
                 updateElement(assigneeFiltersParent, 'display', expandButtonPressed ? 'none' : '', false);
+            } else if (quickFilters == null) {
+                // current design (2026-12): same result - one row with people avatars, quick filters and this button
+                toggleCurrentToolbar(assigneeFilters, expandButtonPressed);
             }
             // remove settings button
             navDiv = document.querySelector("[data-testid='horizontal-nav-page-topbar.ui.horizontal-nav-page-topbar']");
@@ -145,7 +209,9 @@
             }
             // remove extra space from the quick filters
             navDiv = document.querySelector("[data-testid='software-board.header.controls-bar']");
-            updateElement(navDiv.parentNode.parentNode, 'padding-top', expandButtonPressed ? '0' : '', false);
+            if (navDiv != null) { // gone in the current design
+                updateElement(navDiv.parentNode.parentNode, 'padding-top', expandButtonPressed ? '0' : '', false);
+            }
         } else {
             // old navigation
             // remove top menu
@@ -233,6 +299,47 @@
             // expand content
             updateElement(document.documentElement, '--leftSidebarWidth', expandButtonPressed ? '0px' : '', false);
             updateElement(document.documentElement, '--topNavigationHeight', expandButtonPressed ? '0px' : '', false);
+        }
+    }
+
+    // Current design: rows = [toolbar left: search, avatars, Filter, Group by] [toolbar right: sprint, insights,
+    // settings, ..., more] [quick filters]. Focus mode moves the people avatars to the start of the quick filters row
+    // (once, like the previous design) and hides both toolbar parts, so only the quick filters row stays.
+    function toggleCurrentToolbar(assigneeFilters, pressed) {
+        if (pressed) {
+            const rightGroup = findToolbarRightGroup();
+            const quickRow = findQuickFiltersRow(rightGroup);
+            if (rightGroup == null || quickRow == null) {
+                focusToolbar = null; // nothing to keep the button in: leave the toolbar as is
+                return;
+            }
+            const rows = rightGroup.parentElement;
+            const search = document.querySelector("[data-testid='filter-refinement.ui.search-field']");
+            const leftGroup = [...rows.children].find(child => child.contains(search));
+            focusToolbar = { rows: rows, leftGroup: leftGroup, rightGroup: rightGroup };
+
+            const button = document.getElementById('custom_expand_button');
+            if (button != null && button.parentElement.parentElement !== quickRow) {
+                quickRow.appendChild(button.parentElement); // the button must stay visible
+            }
+            if (assigneeFilters != null && quickRow.getAttribute('focus_modified') != 'true') {
+                const avatars = assigneeFilters.querySelector(':scope > div'); // fieldset > legend + div with the avatars
+                if (avatars != null) {
+                    quickRow.insertBefore(avatars, quickRow.firstChild); // move people filter before quick filters
+                    quickRow.setAttribute('focus_modified', 'true');
+                }
+            }
+        }
+        if (focusToolbar == null) {
+            return;
+        }
+        if (focusToolbar.leftGroup != null) {
+            updateElement(focusToolbar.leftGroup, 'display', pressed ? 'none' : '', false);
+        }
+        updateElement(focusToolbar.rightGroup, 'display', pressed ? 'none' : '', false);
+        updateElement(focusToolbar.rows, 'padding-top', pressed ? '12px' : '', false);
+        if (!pressed) {
+            focusToolbar = null;
         }
     }
 

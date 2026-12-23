@@ -1,14 +1,12 @@
 // ==UserScript==
 // @name         JIRA board highlighter
 // @namespace    http://tampermonkey.net/
-// @version      2.12
+// @version      2.14
 // @description  Add days in column as text, make epic clickable
 // @author       You
 // @match        https://tinypass.atlassian.net/jira/*
 // @icon         data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==
 // @grant        GM_addStyle
-// @require      https://ajax.googleapis.com/ajax/libs/jquery/3.4.1/jquery.min.js
-// @require      https://gist.github.com/raw/2625891/waitForKeyElements.js
 // ==/UserScript==
 
 (function () {
@@ -21,21 +19,24 @@
 
     let counter = 0;
 
-    const processedCardTag = 'duration_processed';
-
     const HIGHLIGHTER_ID = 'custom_highlighter';
     const HIGHLIGHTER_MENU_ID = 'custom_highlighter_menu';
 
-    // card content wrapper: padding lives on the parent of the content sections
-    // (old emotion class .yse7za_content is gone since the compiled-CSS migration)
+    // "days in column" badge for the new board UI. AUI lozenge classes (aui-lozenge, ghx-label-*)
+    // are not styled there anymore, so the badge carries its own styles (Atlassian design tokens).
+    GM_addStyle(`
+        .jbh-days { box-sizing: border-box; width: 100%; padding: 2px 8px; border-radius: 4px;
+                    font-size: 11px; font-weight: 600; line-height: 16px; text-transform: uppercase;
+                    text-align: center; white-space: nowrap; }
+        .jbh-ok   { background: var(--ds-background-success, #dcfff1); color: var(--ds-text-success, #216e4e); }
+        .jbh-late { background: var(--ds-background-danger, #ffeceb);  color: var(--ds-text-danger, #ae2e24); }
+    `);
+    // previous React design: tighter card content padding (parent of the content sections)
     GM_addStyle('div:has(> [data-component-selector="platform-card.ui.card.card-content.content-section"]) { padding: 4px !important; }');
 
-    waitForKeyElements(
-        '<div id="content" class="z-index-content">',
-        onElement
-    );
+    setInterval(onElement, 1000);
 
-    async function onElement(element) {
+    async function onElement() {
         const content = document.getElementById(HIGHLIGHTER_ID);
         if (content == null) {
             let boardContainer = document.getElementById('ghx-pool');
@@ -50,8 +51,6 @@
                 // new JIRA UI
                 onRefreshNew();
             }
-            // wait for 1 second before next review
-            await new Promise(resolve => setTimeout(resolve, 1000));
         }
 
         const menuItem = document.getElementById(HIGHLIGHTER_MENU_ID);
@@ -159,83 +158,80 @@
     }
     */
 
-    async function onRefreshNew() {
-        await new Promise(resolve => setTimeout(resolve, 5000));
+    function onRefreshNew() {
+        if (!showDelays) {
+            return;
+        }
+        // Cards are re-rendered by React (drag & drop, filters, virtualization), so every tick
+        // re-checks all cards: a card is done when our badge is still inside it.
 
-        let cardMarkers = document.querySelectorAll('[data-testid="platform-card.ui.card.focus-container"]');
-        cardMarkers.forEach(async cardMarker => {
-            let card = cardMarker.parentNode;
-            // drill down to card container
-            let cardContainer = await getChild(card, 4, [1, 0, 0, 0]);
+        // Current design (2026-12): div[data-testid="board.content.cell.card"] > div > a (full-card overlay link)
+        //                                                                         + div (grid: summary, parent, footer rows)
+        // The native indicator sits in the footer as
+        // div[role="presentation"] > span[role="img"][aria-label="N days in column"] (clock icon + "Nd").
+        // The badge is appended to the inner div after the grid, so it is the full-width bottom line of the card.
+        document.querySelectorAll('[data-testid="board.content.cell.card"]').forEach(card => {
+            const indicator = card.querySelector('[role="img"][aria-label*="in column"]');
+            if (indicator != null) {
+                addDaysBadge(card.querySelector(':scope > div'), indicator,
+                    getIndicatorWrapper(indicator));
+            }
+        });
+
+        // Previous design, still used by some boards (e.g. company-managed AI3/426):
+        // button[data-testid="platform-card.ui.card.focus-container"] + div > div > div > div (card container),
+        // the native indicator is the "dots" element role="tooltip" aria-label="N days in this column".
+        document.querySelectorAll('[data-testid="platform-card.ui.card.focus-container"]').forEach(cardMarker => {
+            const cardContainer = getChild(cardMarker.parentNode, [1, 0, 0, 0]);
             if (cardContainer != null) {
-                const processed = cardContainer.getAttribute(processedCardTag);
-                if (processed == null || processed != 'true') {
-                    processIssueCard(cardContainer);
-                    cardContainer.setAttribute(processedCardTag, 'true');
+                const indicator = cardContainer.querySelector('[role="tooltip"][aria-label*="in this column"]');
+                if (indicator != null) {
+                    addDaysBadge(cardContainer, indicator, indicator);
                 }
             }
         });
     }
 
-    async function getChild(node, level, path) {
+    // the indicator's own div[role="presentation"] wrapper, or the indicator itself;
+    // only the direct parent, so a markup change can never hide a column or the board
+    function getIndicatorWrapper(indicator) {
+        const wrapper = indicator.parentElement;
+        return wrapper != null && wrapper.getAttribute('role') == 'presentation' ? wrapper : indicator;
+    }
+
+    function getChild(node, path) {
         let child = node;
-        for (let i = 0; i < level; i++) {
-            const childPosition = path[i];
-            if (childPosition > child.childNodes.length - 1) {
-                // check array index
-                return null;
-            }
-            child = child.childNodes[childPosition];
+        for (const childPosition of path) {
+            child = child.children[childPosition];
             if (child == null) {
-                break;
+                return null;
             }
         }
         return child;
     }
 
-    // add days into JIRA card and hide dots if need
-    // Days come from Jira's own native tooltip (role="tooltip" aria-label="N days in this column"),
-    // already rendered on every card - no REST call or cache needed anymore.
-    async function processIssueCard (card) {
-        if (card != null && card.parentNode.childElementCount > 0) {
-            let dotsContainer = card.querySelector('[role="tooltip"][aria-label*="in this column"]');
-            if (dotsContainer != null) {
-                const match = dotsContainer.getAttribute('aria-label').match(/(\d+)\s+days?\s+in this column/i);
-                if (match != null) {
-                    const daysValue = parseInt(match[1]);
-                    let element = document.createElement('div');
-                    if (daysValue <= delayMax) {
-                        element.setAttribute('class', 'aui-lozenge ghx-label-6');
-                    } else {
-                        element.setAttribute('class', 'aui-lozenge ghx-label-14');
-                    }
-                    // aui-lozenge is inline-block; card content wrapper is no longer flex, so stretch explicitly
-                    element.setAttribute('style', 'font-size:80%; display:block');
-                    element.innerHTML = daysValue + ' days in column';
-                    card.appendChild(element);
-                    // remove dots
-                    if (removeDots) {
-                        let dotsContainerParent = dotsContainer.parentNode;
-                        dotsContainerParent.removeChild(dotsContainer);
-                    }
-                    // make epic clickable
-                    if (clickableEpics) {
-                        // const epicKey = ...;
-                        // if (epicKey != null && epicKey != '') {
-                        //     let epicContainer = card.getElementsByClassName('l1vxah-0 cKAygz');
-                        //     if (epicContainer != null) {
-                        //         let epicSpan = epicContainer[0];
-                        //         let epicURL = document.createElement('a');
-                        //         epicURL.setAttribute('href', '/browse/' + epicKey);
-                        //         epicURL.innerHTML = epicSpan.parentNode.innerHTML;
-                        //         epicSpan.parentNode.appendChild(epicURL);
-                        //         epicSpan.parentNode.removeChild(epicSpan);
-                        //     }
-                        // }
-                    }
-                }
-            }
+    // add "N days in column" badge as the last child of container and hide the native indicator if need
+    function addDaysBadge(container, indicator, nativeElement) {
+        if (container == null || container.querySelector('.jbh-days') != null) {
+            return;
         }
+        // Jira switches units for long stays: "8 days in column", "7 months in column"
+        const label = indicator.getAttribute('aria-label');
+        const match = label.match(/(\d+)\s+(day|week|month|year)s?\s+in (?:this )?column/i);
+        if (match == null) {
+            return;
+        }
+        const unitDays = { day: 1, week: 7, month: 30, year: 365 };
+        const daysValue = parseInt(match[1]) * unitDays[match[2].toLowerCase()];
+        const element = document.createElement('div');
+        element.className = 'jbh-days ' + (daysValue <= delayMax ? 'jbh-ok' : 'jbh-late');
+        element.textContent = label.replace(/ in this column/i, ' in column');
+        container.appendChild(element);
+        // hide the native indicator (hidden, not removed: the node belongs to React)
+        if (removeDots) {
+            nativeElement.style.display = 'none';
+        }
+        // clickableEpics: not needed on the React boards - the card's epic / parent chip is native
     }
 
     function onRefreshOld(boardContainer) {
