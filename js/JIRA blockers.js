@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JIRA blockers
 // @namespace    http://tampermonkey.net/
-// @version      3.2
+// @version      3.4
 // @description  hide unnecessary elements, mark scope creep issues added after sprint start
 // @author       You
 // @match        https://tinypass.atlassian.net/jira/*
@@ -25,7 +25,7 @@
     GM_addStyle(`
         .jbl-link { display: inline-block; box-sizing: border-box; max-width: 100%; overflow: hidden;
                     text-overflow: ellipsis; vertical-align: middle; padding: 0 4px; border-radius: 3px;
-                    font-size: 11px; font-weight: 600; line-height: 16px; text-transform: uppercase;
+                    font-size: 9px; font-weight: 600; line-height: 13px; text-transform: uppercase;
                     white-space: nowrap; text-decoration: none; }
         .jbl-link:hover { text-decoration: underline; }
         .jbl-done, .jbl-done:hover { background: var(--ds-background-success, #dcfff1); color: var(--ds-text-success, #216e4e);

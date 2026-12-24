@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JIRA board highlighter
 // @namespace    http://tampermonkey.net/
-// @version      2.14
+// @version      2.15
 // @description  Add days in column as text, make epic clickable
 // @author       You
 // @match        https://tinypass.atlassian.net/jira/*
@@ -26,7 +26,7 @@
     // are not styled there anymore, so the badge carries its own styles (Atlassian design tokens).
     GM_addStyle(`
         .jbh-days { box-sizing: border-box; width: 100%; padding: 2px 8px; border-radius: 4px;
-                    font-size: 11px; font-weight: 600; line-height: 16px; text-transform: uppercase;
+                    font-size: 10px; font-weight: 600; line-height: 14px; text-transform: uppercase;
                     text-align: center; white-space: nowrap; }
         .jbh-ok   { background: var(--ds-background-success, #dcfff1); color: var(--ds-text-success, #216e4e); }
         .jbh-late { background: var(--ds-background-danger, #ffeceb);  color: var(--ds-text-danger, #ae2e24); }
