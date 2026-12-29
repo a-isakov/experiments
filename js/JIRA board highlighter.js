@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JIRA board highlighter
 // @namespace    http://tampermonkey.net/
-// @version      2.15
+// @version      2.16
 // @description  Add days in column as text, make epic clickable
 // @author       You
 // @match        https://tinypass.atlassian.net/jira/*
@@ -24,8 +24,10 @@
 
     // "days in column" badge for the new board UI. AUI lozenge classes (aui-lozenge, ghx-label-*)
     // are not styled there anymore, so the badge carries its own styles (Atlassian design tokens).
+    // The badge touches the card edges in both React designs, so it has the same radius as the card.
     GM_addStyle(`
-        .jbh-days { box-sizing: border-box; width: 100%; padding: 2px 8px; border-radius: 4px;
+        .jbh-days { box-sizing: border-box; width: 100%; padding: 2px 8px;
+                    border-radius: var(--ds-radius-large, 8px);
                     font-size: 10px; font-weight: 600; line-height: 14px; text-transform: uppercase;
                     text-align: center; white-space: nowrap; }
         .jbh-ok   { background: var(--ds-background-success, #dcfff1); color: var(--ds-text-success, #216e4e); }
@@ -33,6 +35,14 @@
     `);
     // previous React design: tighter card content padding (parent of the content sections)
     GM_addStyle('div:has(> [data-component-selector="platform-card.ui.card.card-content.content-section"]) { padding: 4px !important; }');
+    // current design (2026-12): the grid next to the overlay link has only a bottom padding, side paddings
+    // are on every row and the top one is the margin of the first row
+    const cardGrid = '[data-testid="board.content.cell.card"] > div > a[data-board-card-link] + div';
+    GM_addStyle(`
+        ${cardGrid} { padding-bottom: 4px !important; }
+        ${cardGrid} > * { padding: 0 4px !important; }
+        ${cardGrid} > :first-child { margin-top: 4px !important; }
+    `);
 
     setInterval(onElement, 1000);
 

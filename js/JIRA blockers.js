@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JIRA blockers
 // @namespace    http://tampermonkey.net/
-// @version      3.4
+// @version      3.5
 // @description  hide unnecessary elements, mark scope creep issues added after sprint start
 // @author       You
 // @match        https://tinypass.atlassian.net/jira/*
@@ -31,6 +31,8 @@
         .jbl-done, .jbl-done:hover { background: var(--ds-background-success, #dcfff1); color: var(--ds-text-success, #216e4e);
                     text-decoration: line-through; }
         .jbl-open { background: var(--ds-background-danger-bold, #c9372c); color: var(--ds-text-inverse, #ffffff); }
+        /* one lozenge (13px) per row: the row line-height sets the gap between them (3.5px) */
+        #blockers_container_left > div, #blockers_container_right > div { line-height: 16.5px; }
         /* current design: the card grid has no padding, every row brings its own */
         [data-testid="board.content.cell.card"] #blockers_container { padding: 0 12px 8px; }
     `);
